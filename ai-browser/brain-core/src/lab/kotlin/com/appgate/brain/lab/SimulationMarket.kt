@@ -9,7 +9,9 @@ import java.net.URLEncoder
 import java.util.Random
 
 /** Stateful wire-format environment. Correct answers and fault flags never enter page JSON. */
-class SimulationMarket(val scenario: Scenario) : Renderer {
+class SimulationMarket(val scenario: Scenario, private val expandableListingKey: String? = null) : Renderer {
+    var descriptionExpanded = false
+        private set
     val catalog: List<SimListing> = if (scenario.emptyCatalog) emptyList() else listOf(
         SimListing("k1", scenario.query, 7500, 142000, null),
         SimListing("k2", scenario.query, 7950, 121500, "3.73"),
@@ -64,7 +66,7 @@ class SimulationMarket(val scenario: Scenario) : Renderer {
     override fun navigate(url: String, timeoutMs: Long): RendererResult {
         rendererCommands++
         if (URI(url).host != scenario.host) return RendererResult(false, "outside simulation")
-        this.url = url; panel = false
+        this.url = url; panel = false; descriptionExpanded = false
         if (URI(url).path == "/search") {
             val query = URI(url).rawQuery.orEmpty().split('&').associate {
                 it.substringBefore('=') to URLDecoder.decode(it.substringAfter('=', ""), "UTF-8")
@@ -80,7 +82,7 @@ class SimulationMarket(val scenario: Scenario) : Renderer {
         return RendererResult(true)
     }
 
-    override fun back(timeoutMs: Long): RendererResult { rendererCommands++; panel = false; url = resultUrl(); revision++; return RendererResult(true) }
+    override fun back(timeoutMs: Long): RendererResult { rendererCommands++; panel = false; descriptionExpanded = false; url = resultUrl(); revision++; return RendererResult(true) }
 
     override fun act(command: JsonObject, timeoutMs: Long): RendererResult {
         rendererCommands++
@@ -97,6 +99,10 @@ class SimulationMarket(val scenario: Scenario) : Renderer {
         }
         if (popup && control != "close") return RendererResult(false, "DIALOG_BLOCKING")
         when (control) {
+            "description" -> {
+                if (cmd != "click") return RendererResult(false, "NOT_CLICKABLE")
+                descriptionExpanded = !descriptionExpanded
+            }
             "close" -> popup = false
             "search" -> {
                 if (cmd != "type") return RendererResult(false, "NOT_TYPABLE")
@@ -113,7 +119,10 @@ class SimulationMarket(val scenario: Scenario) : Renderer {
                 if (panel) draftFilters[control] = value else { appliedFilters[control] = value; page = 1; url = resultUrl() }
             }
             "next" -> { page++; url = resultUrl() }
-            else -> if (control.startsWith("item:")) url = "https://${scenario.host}/item/${control.removePrefix("item:")}" else return RendererResult(false)
+            else -> if (control.startsWith("item:")) {
+                descriptionExpanded = false
+                url = "https://${scenario.host}/item/${control.removePrefix("item:")}"
+            } else return RendererResult(false)
         }
         revision++
         return RendererResult(true)
@@ -220,6 +229,15 @@ class SimulationMarket(val scenario: Scenario) : Renderer {
                         raw.put("detailText", "2010 ${listing.vehicle} \$${listing.price} ${listing.mileage} miles. Description: " +
                             (listing.axle?.let { "$it axle ratio." } ?: "Well maintained. No axle specification supplied."))
                         signals.put("detailHint", true).put("h1", "2010 ${listing.vehicle}").put("priceCount", 1)
+                        if (listing.key == expandableListingKey) {
+                            element("description", "button", if (descriptionExpanded) "Show less" else "Read more",
+                                props = mapOf("expanded" to descriptionExpanded))
+                            if (descriptionExpanded) {
+                                val extra = " Additional description: the rear seats fold flat and the cargo cover is removable."
+                                raw.put("detailText", raw.optString("detailText") + extra)
+                                signals.put("textLength", signals.optInt("textLength") + extra.length)
+                            }
+                        }
                         element("commit", "button", "Buy now")
                     }
                 }

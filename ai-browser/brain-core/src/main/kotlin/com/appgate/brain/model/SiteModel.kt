@@ -97,6 +97,8 @@ class SiteModel(val host: String) {
     var challengesToday: Int = 0
     var challengeDay: Long = 0L
     var lessonOrdinal: Int = 0
+    // Position in the visible results for the description lesson. Never retain item identity.
+    var descriptionProbeIndex: Int = 0
     var learningBlockedUntil: Long = 0L
     var learningNeedsHuman: Boolean = false
     var lastLearningStatus: String = ""
@@ -165,6 +167,7 @@ class SiteModel(val host: String) {
     fun toJson(): JsonObject = JsonObject()
         .put("host", host).put("version", siteVersion).put("version_at", versionChangedAt).put("seen", lastSeenAt)
         .put("consolidated", lastConsolidatedAt).put("challenges", challengesToday).put("challenge_day", challengeDay)
+        .also { if (descriptionProbeIndex != 0) it.put("description_probe_index", descriptionProbeIndex) }
         .put("lesson_ordinal", lessonOrdinal).put("learning_blocked_until", learningBlockedUntil)
         .put("learning_needs_human", learningNeedsHuman).put("learning_status", lastLearningStatus)
         .put("learning_observed_at", learningObservedAt)
@@ -184,6 +187,8 @@ class SiteModel(val host: String) {
         .put("brier_sum", brierSum).put("brier_n", brierCount)
 
     companion object {
+        // The page extractor exposes at most 120 result cards per observation.
+        const val MAX_DESCRIPTION_PROBES = 120
         private val LEARNING_FACET_KEYS = (setOf("make", "model", "condition", "fuel", "transmission", "body_style", "drivetrain", "color") +
             setOf("price", "mileage", "year", "distance", "bedrooms", "bathrooms").flatMap { listOf(it, "${it}_min", "${it}_max") }).toSet()
 
@@ -196,6 +201,7 @@ class SiteModel(val host: String) {
             m.challengesToday = o.optInt("challenges")
             m.challengeDay = o.optLong("challenge_day")
             m.lessonOrdinal = o.optInt("lesson_ordinal")
+            m.descriptionProbeIndex = o.optInt("description_probe_index").coerceIn(0, MAX_DESCRIPTION_PROBES - 1)
             m.learningBlockedUntil = o.optLong("learning_blocked_until")
             m.learningNeedsHuman = o.optBoolean("learning_needs_human")
             m.lastLearningStatus = o.optString("learning_status")

@@ -255,7 +255,7 @@ class BrainEngine(
      * Prefer another runnable item to repairing an unchanged held item. If all
      * candidates are held, preserve the existing bounded repair path and holds. */
     private fun learningTarget(ledger: TaskLedger, page: SemanticPageState, site: SiteModel): LearningTarget? {
-        val candidates = LearningOpportunities.targets(page, ledger.lesson)
+        val candidates = LearningOpportunities.targets(page, ledger.lesson, site.descriptionProbeIndex)
         if (candidates.size <= 1) return candidates.firstOrNull()
         return candidates.firstOrNull { target ->
             val params = skillParams(ledger) + target.params
@@ -862,6 +862,12 @@ class BrainEngine(
     private fun afterVerified(ledger: TaskLedger, before: SemanticPageState, after: SemanticPageState, grounded: GroundedStep, site: SiteModel) {
         val role = grounded.step.role
         val key = grounded.step.facetKey
+        val selected = grounded.action.target
+        if (ledger.goal.intent == GoalIntent.LEARN_SITE && ledger.lesson == "expand_description" &&
+            ledger.programCapability == "open_item" && grounded.action.kind == ActionKind.CLICK &&
+            selected?.role == Role.RESULT_ITEM && selected.itemKey != null) {
+            LearningOpportunities.recordDescriptionProbe(site, before, after, selected.itemKey)
+        }
         if ((role == Role.FACET || role == Role.FACET_APPLY) && key != null && !key.startsWith("$")) {
             val value = grounded.step.arg
             if (after.constraintsActive[key]?.let { value != null && Verifier.valuesMatch(value, it) } == true) ledger.appliedConstraints += key
@@ -1171,7 +1177,7 @@ class BrainEngine(
             val alreadyUsed = ledger.proposalCorrectionUsed
             ledger.proposalCorrectionUsed = true
             if (pending!!.target != null) {
-                val original = LearningOpportunities.targets(sps,ledger.lesson).firstOrNull { target ->
+                val original = LearningOpportunities.targets(sps, ledger.lesson, site.descriptionProbeIndex).firstOrNull { target ->
                     target.skillId==capability && target.params["item"]?.let { com.appgate.brain.util.Hashing.short(it) }==pending.target
                 }
                 if (original != null) params = params + original.params

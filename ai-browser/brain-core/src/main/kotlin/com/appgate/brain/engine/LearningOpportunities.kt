@@ -106,9 +106,27 @@ object LearningOpportunities {
         }
     }
 
+    private fun descriptionItems(page: SemanticPageState): List<String> {
+        val safe = controls(page).filter { it.role == Role.RESULT_ITEM }.mapNotNull { it.itemKey }.toHashSet()
+        return page.results?.itemKeys.orEmpty().asSequence().filter { it in safe }
+            .distinct().take(SiteModel.MAX_DESCRIPTION_PROBES).toList()
+    }
+
+    /** Advance past the actual verified click only when its settled destination lacks the lesson.
+     * A modal, busy page or human boundary leaves the probe inconclusive. */
+    fun recordDescriptionProbe(site: SiteModel, before: SemanticPageState, after: SemanticPageState, item: String) {
+        if (before.pageType != PageType.RESULTS || before.settle != Settle.IDLE ||
+            after.pageType != PageType.DETAIL || after.settle != Settle.IDLE ||
+            before.isHumanOnly || after.isHumanOnly || before.dialogOpen || after.dialogOpen ||
+            before.host != after.host || target(after, "expand_description") != null) return
+        val items = descriptionItems(before)
+        val opened = items.indexOf(item)
+        if (opened >= 0) site.descriptionProbeIndex = (opened + 1) % items.size
+    }
+
     /** A held result is not evidence that every other result is unusable.
      * Keep values task-local, deduplicate stable item keys, and bound each probe. */
-    fun targets(page: SemanticPageState, lesson: String): List<LearningTarget> {
+    fun targets(page: SemanticPageState, lesson: String, descriptionProbeIndex: Int = 0): List<LearningTarget> {
         val first = target(page, lesson) ?: return emptyList()
         if (lesson in setOf("select_facet", "constrain_numeric") && first.skillId in setOf("open_facet", lesson)) {
             // A held facet does not hold every other workspace in its lesson family.
@@ -121,6 +139,14 @@ object LearningOpportunities {
                 .distinctBy { it.params["key"] }.take(8).toList()
         }
         if (first.skillId != "open_item") return listOf(first)
+        if (lesson == "expand_description") {
+            val items = descriptionItems(page)
+            if (items.isEmpty()) return emptyList()
+            val start = Math.floorMod(descriptionProbeIndex, items.size)
+            return List(minOf(8, items.size)) { step ->
+                first.copy(params = mapOf("item" to items[(start + step) % items.size]))
+            }
+        }
         return controls(page).asSequence()
             .filter { it.role == Role.RESULT_ITEM && it.itemKey != null && it.itemKey in page.resultKeys }
             .distinctBy { it.itemKey }.take(8)

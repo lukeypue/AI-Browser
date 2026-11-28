@@ -139,4 +139,62 @@ class AlternateListingLearningTest {
         } finally { directory.deleteRecursively() }
     }
 
+
+    @Test fun verifiedOpeningWithoutExpansionExploresAnotherListingAfterReload() {
+        val storage = InMemoryStorage()
+        fun visit(lesson: String): Pair<String, TaskLedger> {
+            val fake = fake()
+            val memory = Memory(storage) { now }
+            val goal = Goal("visit", GoalIntent.LEARN_SITE, "synthetic detail", "Ford", emptyList(),
+                budget = Budget(actions = 8, llmCalls = 0, wallMs = 10000))
+            val ledger = TaskLedger(goal.id, goal, fake.host, fake.url).apply {
+                this.lesson = lesson
+                lastCheckpointUrl = fake.url
+            }
+            val out = engine(fake, memory).runTask(ledger, EngineMode.TRAIN)
+            Curriculum.recordAttempt(memory.site(fake.host), out, now)
+            memory.saveSite(memory.site(fake.host))
+            return fake.url to out
+        }
+
+        val first = visit("expand_description")
+        assertEquals(TaskStatus.PARTIAL, first.second.status)
+        assertTrue("open_item" in first.second.successfulSkills)
+        assertFalse("expand_description" in first.second.attemptedSkills)
+        val ordinary = visit("open_item")
+        assertEquals("Ordinary opening keeps its existing preference", first.first, ordinary.first)
+        val second = visit("expand_description")
+        assertNotEquals("A verified opening without the lesson must advance exploration after reload", first.first, second.first)
+        assertEquals(0, second.second.llmCalls)
+        assertFalse("Navigation cannot earn expansion credit", "expand_description" in second.second.successfulSkills)
+    }
+
+    @Test fun descriptionProbeWrapsPastEightEligibleResultsAndIgnoresInconclusivePages() {
+        val template = page(fake())
+        val source = template.affordances.first { it.role == Role.RESULT_ITEM }
+        val cards = (0..11).map { source.copy(id = "synthetic-$it", itemKey = "result-$it") }
+        val results = template.copy(affordances = cards.reversed(),
+            collections = template.collections.map { it.copy(itemKeys = cards.map { card -> card.itemKey!! }) })
+        val detail = results.copy(pageType = PageType.DETAIL, affordances = emptyList(), collections = emptyList())
+        val site = SiteModel(results.host)
+        fun record(after: SemanticPageState, key: String = "result-9") =
+            LearningOpportunities.recordDescriptionProbe(site, results, after, key)
+
+        record(detail)
+        val restored = SiteModel.fromJson(site.toJson())
+        val window = LearningOpportunities.targets(results, "expand_description", restored.descriptionProbeIndex)
+        assertEquals(listOf(10, 11, 0, 1, 2, 3, 4, 5).map { "result-$it" }, window.map { it.params["item"] })
+        val withControl = detail.copy(affordances = listOf(source.copy(role = Role.EXPAND_TEXT)))
+        for (inconclusive in listOf(detail.copy(settle = Settle.BUSY), detail.copy(authWall = true),
+                detail.copy(dialogOpen = true), detail.copy(host = "other.synthetic"), withControl)) {
+            record(inconclusive, "result-1")
+            assertEquals(10, site.descriptionProbeIndex)
+        }
+        record(detail, "absent-result")
+        assertEquals(10, site.descriptionProbeIndex)
+        record(detail, "result-11")
+        assertEquals(0, site.descriptionProbeIndex)
+        assertFalse(site.toJson().keys.contains("description_probe_index"))
+        assertEquals(0, SiteModel.fromJson(site.toJson()).descriptionProbeIndex)
+    }
 }

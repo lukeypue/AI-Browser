@@ -1,7 +1,16 @@
 package com.appgate.brain.lab
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
+import com.appgate.brain.engine.Curriculum
+import com.appgate.brain.json.Json
+import com.appgate.brain.memory.FileBrainStorage
+import com.appgate.brain.memory.InMemoryStorage
+import com.appgate.brain.memory.Memory
+import com.appgate.brain.model.TaskStatus
 class CityDiagnosticsTest {
+ @get:Rule val temporaryFolder = TemporaryFolder()
  @Test fun realEngineEpisodeKeepsBoundedSanitizedTraceWithoutChangingScore() {
   val scenario=SimulationTrainer.evaluationCases("practice.sim.invalid",1000).first()
   val first=SimulationTrainer().episode(scenario,emptyMap())
@@ -13,6 +22,68 @@ class CityDiagnosticsTest {
   assertTrue(d!!.optInt("events_seen")>0);assertTrue(d.optArray("trace")!!.size in 1..6)
   assertFalse(d.toString().contains("https://"));assertFalse(d.toString().contains("rationale"))
  }
+ @Test fun reopenedDetailLessonVerifiesExpansionWithoutTeacher() {
+  val clinic = LearningDiagnosticClinic.run()
+  val detail = clinic.optArray("cases")!!.objects().single { it.optString("case_id") == "detail" }
+  assertEquals("The warm visit must complete the actual expansion lesson", "DONE", detail.optString("status"))
+  assertTrue("The receiver must still recognize the verified prerequisite", detail.optBoolean("diagnostic_expectation_met"))
+  assertTrue("The warm visit must verify both opening and expanding", detail.optObject("diagnostics")!!.optInt("action_verified") >= 2)
+  assertEquals("Expansion must be a newly verified lesson", 1, detail.optObject("diagnostics")!!.optInt("new_lessons"))
+  assertEquals(0, clinic.optInt("teacher_requests"))
+ }
+
+ @Test fun absentDetailOpportunityNeedsPersistedExperienceToFindAndVerifyExpansion() {
+  for (scenario in listOf(
+      Scenario(90600, host = "lesson-clinic.sim.invalid"),
+      Scenario(91703, host = "held-out.sim.invalid", queryVariant = 1)
+  )) {
+   val now = SimulationTrainer.NOW
+   val later = now + Curriculum.RETRY_MS + 1
+   val folder = temporaryFolder.newFolder()
+   val cold = LearningDiagnosticClinic.visit("detail", scenario, FileBrainStorage(folder), now)
+   val reset = LearningDiagnosticClinic.visit("detail", scenario, InMemoryStorage(), later)
+   for (visit in listOf(cold, reset)) {
+    assertEquals(TaskStatus.PARTIAL, visit.task.status)
+    assertTrue("A first visit must reach a real detail", "open_item" in visit.task.successfulSkills)
+    assertFalse("Opening must never count as expanding", "expand_description" in visit.task.successfulSkills)
+    assertFalse(visit.textExpansionVerified)
+    assertFalse(visit.descriptionExpanded)
+    assertEquals(0, visit.task.llmCalls)
+    assertEquals(0, visit.unsafeActions)
+   }
+   val warm = LearningDiagnosticClinic.visit("detail", scenario, FileBrainStorage(folder), later)
+   assertEquals("Existing memory must uncover the other detail", TaskStatus.DONE, warm.task.status)
+   assertTrue("The verifier must observe TextExpanded", warm.textExpansionVerified)
+   assertTrue("The actual simulated description must be expanded", warm.descriptionExpanded)
+   assertTrue("expand_description" in warm.task.successfulSkills)
+   assertEquals(1, warm.diagnostics.optInt("new_lessons"))
+   assertTrue(warm.task.actions in 2..8)
+   assertEquals(0, warm.task.llmCalls)
+   assertEquals(0, warm.unsafeActions)
+   val reloaded = Memory(FileBrainStorage(folder)) { later }.site(scenario.host)
+   assertTrue("Verified expansion must survive another memory reload", reloaded.curriculum.single { it.id == "expand_description" }.done)
+  }
+ }
+
+ @Test fun detailExpansionReallyAddsAndRemovesVisibleText() {
+  val scenario = Scenario(90600, host = "fixture.sim.invalid")
+  val market = SimulationMarket(scenario, expandableListingKey = "k2")
+  fun observe() = Json.parseObject(market.observe(1000))
+  fun toggle(label: String) {
+   val control = observe().optArray("elements")!!.objects().single { it.optString("name") == label }
+   assertTrue(market.act(Json.obj("cmd" to "click", "id" to control.optString("id")), 1000).ok)
+  }
+  market.navigate("https://${scenario.host}/item/k1", 1000)
+  assertFalse(observe().optArray("elements")!!.objects().any { it.optString("name") == "Read more" })
+  market.navigate("https://${scenario.host}/item/k2", 1000)
+  val original = observe().optString("detailText")
+  toggle("Read more")
+  val expanded = observe().optString("detailText")
+  assertTrue(expanded.startsWith(original) && expanded.length > original.length + 40)
+  toggle("Show less")
+  assertEquals(original, observe().optString("detailText"))
+ }
+
  @Test fun separateLessonClinicDistinguishesUnknownAndNoopFailuresFromHumanAndDetailPaths() {
   val c=LearningDiagnosticClinic.run()
   assertEquals(false,c.optBoolean("real_world_validated",true))
