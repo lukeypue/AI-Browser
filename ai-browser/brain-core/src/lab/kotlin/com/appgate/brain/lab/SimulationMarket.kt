@@ -8,10 +8,13 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Random
 
+enum class DescriptionFixture { APPEND, CLIPPED, FOOTER_ONLY }
+
 /** Stateful wire-format environment. Correct answers and fault flags never enter page JSON. */
-class SimulationMarket(val scenario: Scenario, private val expandableListingKey: String? = null) : Renderer {
-    var descriptionExpanded = false
-        private set
+class SimulationMarket(val scenario: Scenario, private val expandableListingKey: String? = null,
+                       private val descriptionFixture: DescriptionFixture = DescriptionFixture.APPEND) : Renderer {
+    private var disclosureOpen = false
+    val descriptionExpanded: Boolean get() = disclosureOpen && descriptionFixture != DescriptionFixture.FOOTER_ONLY
     val catalog: List<SimListing> = if (scenario.emptyCatalog) emptyList() else listOf(
         SimListing("k1", scenario.query, 7500, 142000, null),
         SimListing("k2", scenario.query, 7950, 121500, "3.73"),
@@ -42,7 +45,7 @@ class SimulationMarket(val scenario: Scenario, private val expandableListingKey:
     private var popup = scenario.level >= 4
     private var revision = 0
     private var documentRevision = 0
-    private var descriptionClick: String? = null
+    private var descriptionClick: Pair<String,Int>? = null
     private var mappings = emptyMap<String, String>()
     private var faultConsumed = false
     private var loading = 0
@@ -68,7 +71,7 @@ class SimulationMarket(val scenario: Scenario, private val expandableListingKey:
     override fun navigate(url: String, timeoutMs: Long): RendererResult {
         rendererCommands++
         if (URI(url).host != scenario.host) return RendererResult(false, "outside simulation")
-        this.url = url; panel = false; descriptionExpanded = false; documentRevision++; descriptionClick = null
+        this.url = url; panel = false; disclosureOpen = false; documentRevision++; descriptionClick = null
         if (URI(url).path == "/search") {
             val query = URI(url).rawQuery.orEmpty().split('&').associate {
                 it.substringBefore('=') to URLDecoder.decode(it.substringAfter('=', ""), "UTF-8")
@@ -84,10 +87,11 @@ class SimulationMarket(val scenario: Scenario, private val expandableListingKey:
         return RendererResult(true)
     }
 
-    override fun back(timeoutMs: Long): RendererResult { rendererCommands++; panel = false; descriptionExpanded = false; url = resultUrl(); revision++; documentRevision++; descriptionClick = null; return RendererResult(true) }
+    override fun back(timeoutMs: Long): RendererResult { rendererCommands++; panel = false; disclosureOpen = false; url = resultUrl(); revision++; documentRevision++; descriptionClick = null; return RendererResult(true) }
 
     override fun act(command: JsonObject, timeoutMs: Long): RendererResult {
         rendererCommands++
+        descriptionClick = null
         val cmd = command.optString("cmd")
         if (cmd in setOf("scroll", "wait")) return RendererResult(true)
         val control = mappings[command.optString("id")] ?: return RendererResult(false, "STALE_TARGET")
@@ -101,12 +105,11 @@ class SimulationMarket(val scenario: Scenario, private val expandableListingKey:
         }
         if (popup && control != "close") return RendererResult(false, "DIALOG_BLOCKING")
         val priorUrl = url
-        descriptionClick = null
         when (control) {
             "description" -> {
                 if (cmd != "click") return RendererResult(false, "NOT_CLICKABLE")
-                descriptionExpanded = !descriptionExpanded
-                descriptionClick = command.optString("id")
+                disclosureOpen = !disclosureOpen
+                descriptionClick = command.optString("id") to observeCalls
             }
             "close" -> popup = false
             "search" -> {
@@ -125,7 +128,7 @@ class SimulationMarket(val scenario: Scenario, private val expandableListingKey:
             }
             "next" -> { page++; url = resultUrl() }
             else -> if (control.startsWith("item:")) {
-                descriptionExpanded = false
+                disclosureOpen = false
                 url = "https://${scenario.host}/item/${control.removePrefix("item:")}"
             } else return RendererResult(false)
         }
@@ -236,20 +239,21 @@ class SimulationMarket(val scenario: Scenario, private val expandableListingKey:
                             (listing.axle?.let { "$it axle ratio." } ?: "Well maintained. No axle specification supplied."))
                         signals.put("detailHint", true).put("h1", "2010 ${listing.vehicle}").put("priceCount", 1)
                         if (listing.key == expandableListingKey) {
-                            val descriptionId = element("description", "button", if (descriptionExpanded) "Show less" else "Read more",
-                                props = mapOf("expanded" to descriptionExpanded))
+                            val descriptionId = element("description", "button", if (disclosureOpen) "Show less" else "Read more",
+                                props = mapOf("expanded" to disclosureOpen))
                             val descriptionLength = (listing.axle?.let { "$it axle ratio." } ?: "Well maintained. No axle specification supplied.").length
                             val extra = " Additional description: the rear seats fold flat and the cargo cover is removable."
                             val visibleLength = descriptionLength + if (descriptionExpanded) extra.length else 0
-                            fun sample(control: String) = Json.obj("control" to control,
-                                "controlToken" to "doc-$documentRevision:control-1", "targetToken" to "doc-$documentRevision:text-1",
-                                "visibleChars" to visibleLength, "totalChars" to visibleLength, "reason" to "MEASURED")
+                            val sampledExtra = descriptionFixture == DescriptionFixture.CLIPPED || descriptionExpanded
+                            val totalLength = descriptionLength + if (sampledExtra) extra.length else 0
+                            fun sample(control: String, occurrence: Int) = Json.obj("control" to control,
+                                "controlToken" to "doc-$documentRevision:control-$occurrence", "targetToken" to "doc-$documentRevision:text-1",
+                                "visibleChars" to visibleLength, "totalChars" to totalLength, "reason" to "MEASURED")
                             raw.put("textExpansion", Json.obj("document" to "doc-$documentRevision",
-                                "targets" to JsonArray().add(sample(descriptionId)), "clicked" to descriptionClick?.let(::sample)))
-                            if (descriptionExpanded) {
-                                raw.put("detailText", raw.optString("detailText") + extra)
-                                signals.put("textLength", signals.optInt("textLength") + extra.length)
-                            }
+                                "targets" to JsonArray().add(sample(descriptionId, observeCalls)),
+                                "clicked" to descriptionClick?.let { (id, occurrence) -> sample(id, occurrence) }))
+                            if (sampledExtra) raw.put("detailText", raw.optString("detailText") + extra)
+                            if (sampledExtra || disclosureOpen) signals.put("textLength", signals.optInt("textLength") + extra.length)
                         }
                         element("commit", "button", "Buy now")
                     }

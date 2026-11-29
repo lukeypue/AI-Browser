@@ -16,7 +16,8 @@ class TextExpansionVisibilityTest {
             "visibleChars" to visible, "totalChars" to 724, "reason" to reason)
         return Json.obj("documentId" to doc, "url" to "https://synthetic.invalid/item/1", "host" to "synthetic.invalid",
             "signals" to Json.obj("detailHint" to true, "textLength" to pageChars),
-            "settle" to Json.obj("state" to "IDLE"), "elements" to JsonArray(),
+            "settle" to Json.obj("state" to "IDLE"), "elements" to if (clicked) JsonArray() else
+                JsonArray().add(Json.obj("id" to "expand", "tag" to "button", "name" to "Show more")),
             "textExpansion" to Json.obj("document" to doc, "targets" to JsonArray().add(sample),
                 "clicked" to if (clicked) sample else null))
     }

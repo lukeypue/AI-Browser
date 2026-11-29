@@ -50,7 +50,12 @@ object FailedStrategies {
             // Legacy failures remain held; failing this contract holds it too.
             fun ordered(p: Postcondition): Boolean = p == Postcondition.ResultOrderChanged ||
                 p is Postcondition.AnyOf && p.alternatives.any { child -> ordered(child) }
-            val contract = if (capability == "sort_results" && it.expect.any(::ordered)) ":order-v1" else ""
+            val contract = when {
+                capability == "sort_results" && it.expect.any(::ordered) -> ":order-v1"
+                capability == "expand_description" && it.kind == StepKind.CLICK && it.role == Role.EXPAND_TEXT &&
+                    Postcondition.TextExpanded in it.expect && TextExpansion.hasMeasuredTarget(sps) -> ":visible-text-v1"
+                else -> ""
+            }
             val surface=if(it.kind==StepKind.SCROLL && sps.scrollContext?.let{c->c.valid && c.kind==ScrollTarget.RESULTS_CONTAINER}==true)":results-container-v1" else ""
             "${it.kind}:${it.role}:${facet(f)}:${it.submit}:${it.optional}$movement$contract$surface"
         } ?: "planner"

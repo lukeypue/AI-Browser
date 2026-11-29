@@ -111,61 +111,124 @@
     return clean(parts.join(" ")).slice(0, max);
   }
 
-  // Expansion evidence stays attached to the observed control and its original prose
-  // node, even if clicking removes the control. No page text or DOM identifier is
-  // added to this protocol; opaque identities are process-local only.
+  // The selected control occurrence binds one before/after pair. A separate weak
+  // identity binds its prose node even if clicking removes the control.
   const textIdentities = new WeakMap();
   let nextTextIdentity = 1, lastTextTargets = new Map(), clickedTextTarget = null;
-  function textIdentity(node, kind) {
-    if (!textIdentities.has(node)) textIdentities.set(node, nextTextIdentity++);
-    return documentId + ':' + kind + '-' + textIdentities.get(node);
-  }
-  const textExcluded = 'button, a, input, select, textarea, summary, [role=button], [role=link], nav, header, footer, form, script, style, noscript, template';
-  function proseTarget(control) {
-    const excluded = /^(BODY|HTML|MAIN|NAV|HEADER|FOOTER|FORM)$/;
-    const usable = node => node && !excluded.test(node.tagName) && !node.matches(textExcluded) &&
-      !node.querySelector('nav,header,footer,form,input,select,textarea') && clean(node.textContent).length >= 40;
-    const refs = clean(control.getAttribute('aria-controls')).split(/\s+/).filter(Boolean);
-    if (refs.length) return refs.length === 1 && usable(document.getElementById(refs[0])) ? document.getElementById(refs[0]) : null;
-    if (control.tagName === 'SUMMARY' && control.parentElement?.tagName === 'DETAILS') return control.parentElement;
-    // Local adjacency only. Never guess the main/article/body as a description.
+  let lastProseScope = null, lastProseCards = [];
+  const textExcluded = 'button,a,input,select,textarea,summary,[contenteditable=true],[role=button],[role=link],nav,header,footer,aside,form,script,style,noscript,template,figure,svg,[role=navigation],[role=contentinfo],[role=alert],[role=status],[aria-live]';
+  function proseTarget(control, scope, cards) {
+    if (!scope || !scope.contains(control) || control.parentElement?.closest('nav,header,footer,aside,form') ||
+        cards.some(card => card.contains(control))) return null;
+    const usable = node => {
+      if (!node || node === scope || !scope.contains(node) || node.matches('body,html,main,[role=main]') ||
+          node.closest(textExcluded) || cards.some(card => card.contains(node) || node.contains(card)) ||
+          node.querySelector('nav,header,footer,aside,form,input,select,textarea')) return false;
+      // A bounded prefix is sufficient to identify a prose passage.
+      const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+      let letters = 0;
+      for (let i = 0; i < 128 && walker.nextNode(); i++) {
+        if (walker.currentNode.parentElement.closest(textExcluded)) continue;
+        letters += clean(walker.currentNode.nodeValue.slice(0,256)).length;
+        if (letters >= 40) return true;
+      }
+      return false;
+    };
+    const ref = clean(control.getAttribute('aria-controls'));
+    if (ref) {
+      if (ref.length > 128 || /\s/.test(ref)) return null;
+      const target = document.getElementById(ref);
+      return usable(target) ? target : null;
+    }
+    if (control.tagName === 'SUMMARY' && control.parentElement?.tagName === 'DETAILS')
+      return usable(control.parentElement) ? control.parentElement : null;
     let branch = control;
-    for (let depth = 0; branch && depth < 3; depth++, branch = branch.parentElement) {
-      if (usable(branch.previousElementSibling) && !branch.previousElementSibling.querySelector('button,a,[role=button],[role=link]'))
-        return branch.previousElementSibling;
+    for (let depth = 0; branch && branch !== scope && depth < 3; depth++, branch = branch.parentElement) {
+      const previous = branch.previousElementSibling;
+      if (usable(previous) && !previous.querySelector('button,a,[role=button],[role=link]')) return previous;
       const parent = branch.parentElement;
-      if (!parent || excluded.test(parent.tagName)) break;
-      const ownText = Array.from(parent.childNodes).filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.nodeValue).join(' ');
-      if (clean(ownText).length >= 40 && usable(parent)) return parent;
+      if (!parent || parent === scope || parent.matches('article,main,body,html,nav,header,footer,form')) break;
+      if (Array.from(parent.childNodes).slice(0,64).some(node => node.nodeType === Node.TEXT_NODE &&
+          clean(node.nodeValue.slice(0,256)).length >= 40) && usable(parent)) return parent;
     }
     return null;
   }
+
   function localScrollPositions(target) {
     const positions = [];
+    function remember(el) {
+      if (el.scrollLeft || el.scrollTop || el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1) {
+        const style = getComputedStyle(el);
+        if (/(auto|scroll|hidden|clip)/.test(style.overflowX + ' ' + style.overflowY))
+          positions.push([el, el.scrollLeft, el.scrollTop]);
+      }
+    }
     const descendants = document.createTreeWalker(target, NodeFilter.SHOW_ELEMENT);
-    let child = target;
+    let child = target, visited = 0;
     do {
-      if (positions.length >= 256) return null;
-      positions.push([child, child.scrollLeft, child.scrollTop]);
+      if (++visited > 256) return null;
+      if (!child.closest(textExcluded)) remember(child);
     } while ((child = descendants.nextNode()));
     let depth = 0;
     for (let el = target.parentElement; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
       if (++depth > 32) return null;
-      positions.push([el, el.scrollLeft, el.scrollTop]);
+      remember(el);
     }
     return positions;
   }
-  function measureTextTarget(binding, budget) {
+
+  // Accept or reject entire line fragments together. Split a range only where
+  // clipping crosses its rendered text, with a shared geometry-read ceiling.
+  function visibleCharacters(node, clip, budget) {
+    const range = document.createRange(), text = node.nodeValue;
+    const {left,right,top,bottom} = clip;
+    function count(start, end) {
+      if (!end || start === end) return 0;
+      if (--budget.geometry < 0) return null;
+      range.setStart(node,start); range.setEnd(node,end);
+      const rects = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0);
+      if (!rects.some(r => r.right > left && r.left < right && r.bottom > top && r.top < bottom)) return 0;
+      if (rects.every(r => r.left >= left && r.right <= right && r.top >= top && r.bottom <= bottom))
+        return text.slice(start,end).replace(/\s/g,'').length;
+      if (end-start === 1) return !/\s/.test(text[start]) && rects.some(r =>
+        Math.min(r.right,right)-Math.max(r.left,left) >= r.width*0.9 &&
+        Math.min(r.bottom,bottom)-Math.max(r.top,top) >= r.height*0.9) ? 1 : 0;
+      const middle = Math.floor((start+end)/2), first = count(start,middle);
+      if (first === null) return null;
+      const second = count(middle,end);
+      return second === null ? null : first + second;
+    }
+    return count(0,text.length);
+  }
+  function textBudget() { return {remaining:8192, geometry:512, cache:new WeakMap()}; }
+
+  // The bounded passage is transient in this page. Only counts and a closed
+  // reason leave the renderer. A different passage cannot verify the old one.
+  function textSample(row, binding, sample, phase) {
+    const initial = binding.initial;
+    if (phase === 'observe') binding.initial = sample;
+    else if (!initial || (phase === 'dispatch'
+        ? sample.passage !== initial.passage || sample.visibleChars !== initial.visibleChars
+        : !sample.passage.startsWith(initial.passage))) return {...row, reason:'UNSUPPORTED'};
+    return {...row, visibleChars:sample.visibleChars, totalChars:sample.totalChars, reason:'MEASURED'};
+  }
+
+  function measureTextTarget(binding, budget, phase) {
     const row = {control:binding.control, controlToken:binding.controlToken, targetToken:binding.targetToken,
       visibleChars:0, totalChars:0, reason:'UNBOUND'};
     const target = binding.target;
     if (!target) return row;
     if (!target.isConnected) return {...row, reason:'TARGET_GONE'};
+    if (binding.scope !== lastProseScope || binding.url !== location.href ||
+        target.parentElement !== binding.parent || !lastProseScope.contains(target) ||
+        lastProseCards.some(card => card.contains(target) || target.contains(card)) ||
+        target.closest(textExcluded) || (binding.width > 0 && binding.width !== target.clientWidth))
+      return {...row, reason:'UNSUPPORTED'};
     if (!binding.scrolls || binding.scrolls.some(([el,x,y]) => !el.isConnected || el.scrollLeft !== x || el.scrollTop !== y))
       return {...row, reason:'UNSUPPORTED'};
-    if (budget.cache.has(target)) return {...row, ...budget.cache.get(target)};
+    if (budget.cache.has(target)) return textSample(row,binding,budget.cache.get(target),phase);
     const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
-    let visited = 0, measured = 0;
+    let visited = 0, passage = '';
     while (walker.nextNode()) {
       if (++visited > 256) return {...row, visibleChars:0, totalChars:0, reason:'LIMIT'};
       const node = walker.currentNode, parent = node.parentElement;
@@ -174,6 +237,7 @@
       if (row.totalChars + text.length > 8192 || text.length > budget.remaining) return {...row, visibleChars:0, totalChars:0, reason:'LIMIT'};
       budget.remaining -= text.length;
       row.totalChars += text.length;
+      passage += text.replace(/\s/g,'');
       let left = -Infinity, right = Infinity, top = -Infinity, bottom = Infinity, hidden = false, depth = 0;
       for (let el = parent; el; el = el.parentElement) {
         if (++depth > 32) return {...row, visibleChars:0, totalChars:0, reason:'LIMIT'};
@@ -190,39 +254,37 @@
         if (/(hidden|clip|auto|scroll)/.test(style.overflowY) || Number(style.webkitLineClamp) > 0) {top = Math.max(top, rect.top + el.clientTop); bottom = Math.min(bottom, rect.top + el.clientTop + el.clientHeight);}
       }
       if (hidden) continue;
-      const range = document.createRange();
-      for (let index = 0; index < text.length; index++) {
-        if (/\s/.test(text[index])) continue;
-        if (++measured > 8192) return {...row, visibleChars:0, totalChars:0, reason:'LIMIT'};
-        range.setStart(node, index); range.setEnd(node, index + 1);
-        const r = range.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0 && Math.min(r.right,right)-Math.max(r.left,left) >= r.width * 0.9 &&
-            Math.min(r.bottom,bottom)-Math.max(r.top,top) >= r.height * 0.9) row.visibleChars++;
-      }
+      const count = visibleCharacters(node,{left,right,top,bottom},budget);
+      if (count === null) return {...row, visibleChars:0, totalChars:0, reason:'LIMIT'};
+      row.visibleChars += count;
     }
-    const metrics = {visibleChars:row.visibleChars, totalChars:row.totalChars, reason:'MEASURED'};
-    budget.cache.set(target,metrics);
-    return {...row, ...metrics};
+    const sample = {visibleChars:row.visibleChars, totalChars:row.totalChars, passage};
+    budget.cache.set(target,sample);
+    // Start the serialized row at zero if the passage cannot be compared.
+    return textSample({...row, visibleChars:0, totalChars:0},binding,sample,phase);
   }
-  function textExpansionObservation(authOrChallenge) {
-    if (authOrChallenge) {lastTextTargets = new Map(); clickedTextTarget = null; return null;}
-    const targets = [], bindings = new Map(), budget = {remaining:8192, cache:new WeakMap()};
-    // Reserve the observation budget for the action being verified before scanning
-    // any newly appeared controls. Unrelated disclosures cannot starve it.
-    const clicked = clickedTextTarget ? measureTextTarget(clickedTextTarget,budget) : null;
-    const candidates = [];
-    for (const [control, el] of lastElements) {
-      const namedExpander = /\b(read more|show more|see more|view more|more details|view details|see full|show full|expand|full description|more)\b/i.test(accessibleName(el));
-      if (!el.matches('summary,[aria-expanded]') && !namedExpander) continue;
-      const target = proseTarget(el);
-      if (!target && !namedExpander) continue;
-      candidates.push({control,el,target});
-    }
-    candidates.sort((a,b) => Number(!!b.target)-Number(!!a.target));
-    for (const {control,el,target} of candidates.slice(0,16)) {
-      const binding = {control, controlToken:textIdentity(el,'control'), targetToken:target ? textIdentity(target,'text') : '', target,
+  function textExpansionObservation(scope, cards, elements) {
+    lastProseScope = scope;
+    lastProseCards = scope ? cards : [];
+    if (!scope) { lastTextTargets = new Map(); clickedTextTarget = null; return null; }
+    const targets = [], bindings = new Map(), budget = textBudget();
+    // Keep the action being verified ahead of newly appeared disclosures.
+    const clicked = clickedTextTarget ? measureTextTarget(clickedTextTarget,budget,'after') : null;
+    const candidates = elements.filter(e => /\b(read more|show more|see more|view more|more details|view details|see full|show full|expand|full description|more)\b/i.test(e.name));
+    const candidateIds = new Set(candidates.map(e => e.id));
+    for (const e of elements) if (!candidateIds.has(e.id) && (e.tag === 'summary' || e.expanded != null)) candidates.push(e);
+    for (const e of candidates.slice(0,32)) {
+      if (targets.length === 16 || nextTextIdentity >= 9999998) break;
+      const el = lastElements.get(e.id);
+      if (!el) continue;
+      const target = proseTarget(el,scope,cards);
+      if (!target && !candidateIds.has(e.id)) continue;
+      if (target && !textIdentities.has(target)) textIdentities.set(target, nextTextIdentity++);
+      const binding = {control:e.id, controlToken:documentId+':control-'+nextTextIdentity++,
+        targetToken:target ? documentId+':text-'+textIdentities.get(target) : '',
+        target, parent:target?.parentElement, scope, url:location.href, width:target?.clientWidth,
         scrolls:target ? localScrollPositions(target) : []};
-      bindings.set(control,binding); targets.push(measureTextTarget(binding,budget));
+      bindings.set(e.id,binding); targets.push(measureTextTarget(binding,budget,'observe'));
     }
     lastTextTargets = bindings;
     return {document:documentId, targets, clicked};
@@ -750,7 +812,7 @@
       v: 3,
       documentId,
       scrollContext,
-      textExpansion: textExpansionObservation(authOrChallenge),
+      textExpansion: textExpansionObservation(signals.detailHint && !authOrChallenge ? detailScope(dialogs) : null, cards, elements),
       url: location.href,
       host: location.host.toLowerCase(),
       title: authOrChallenge ? "" : redact(document.title || "", 120),
@@ -867,10 +929,17 @@
     try { el.dispatchEvent(new Ctor(type, Object.assign({ bubbles: true, cancelable: true, composed: true, view: window }, init || {}))); } catch (e) { /* ignore */ }
   }
 
-  function realClick(el) {
-    try { el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }); } catch (e) { try { el.scrollIntoView(); } catch (e2) {} }
+  function realClick(el, binding) {
+    // Scrolling to a descendant button can itself scroll a clipped description.
+    // Bring the disclosure region into the viewport without changing its contents.
+    const anchor = binding?.target?.contains(el) ? binding.target : el;
+    try { anchor.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }); } catch (e) { try { anchor.scrollIntoView(); } catch (e2) {} }
     const r = el.getBoundingClientRect();
     const init = { clientX: Math.round(r.left + r.width / 2), clientY: Math.round(r.top + r.height / 2), button: 0, buttons: 1 };
+    // Re-read after scrolling and immediately before activating the control.
+    // Layout or content that changed while the action was queued earns no credit.
+    if (binding && binding.url === location.href && binding.target === proseTarget(el,lastProseScope,lastProseCards) &&
+        measureTextTarget(binding,textBudget(),'dispatch').reason === 'MEASURED') clickedTextTarget = binding;
     fire(el, "pointerover", init); fire(el, "mouseover", init); fire(el, "pointerdown", init); fire(el, "mousedown", init);
     try { el.focus({ preventScroll: true }); } catch (e) {}
     fire(el, "pointerup", init); fire(el, "mouseup", init);
@@ -1020,6 +1089,8 @@
     // The native session carries mode across documents; apply it before any action.
     if (typeof cmd.guardMode === "string") guard.setMode(cmd.guardMode);
     const acts = new Set(['click', 'type', 'select', 'set_range', 'scroll', 'dismiss', 'navigate', 'back']);
+    const binding = cmd.cmd === 'click' ? lastTextTargets.get(cmd.id) : null;
+    if (acts.has(cmd.cmd) || cmd.cmd === 'wait') { clickedTextTarget = null; lastTextTargets.clear(); }
     if (acts.has(cmd.cmd) && (cmd.expectedDocumentId !== documentId || cmd.expectedUrl !== location.href)) {
       return { ok: false, detail: 'STALE_DOCUMENT' };
     }
@@ -1030,7 +1101,6 @@
         const el = elementFor(cmd.id);
         if (!el) return { ok: false, detail: "TARGET_MISSING" };
         if (guard.blocks(el)) return { ok: false, detail: "GUARD_BLOCKED" };
-        clickedTextTarget = lastTextTargets.get(cmd.id) || null;
         const listingHref = lastListingLinks.get(cmd.id);
         if (guard.mode === "TRAIN" && listingHref && el.tagName === "A") {
           if (el.href !== listingHref) return { ok: false, detail: "STALE_TARGET" };
@@ -1041,7 +1111,7 @@
           navigationPending = true;
           try { location.assign(listingHref); }
           catch (error) { navigationPending = false; throw error; }
-        } else realClick(el);
+        } else realClick(el,binding);
         return { ok: true, detail: "clicked" };
       }
       case "type": {

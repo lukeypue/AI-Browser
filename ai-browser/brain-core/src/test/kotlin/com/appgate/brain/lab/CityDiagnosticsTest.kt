@@ -158,4 +158,19 @@ class CityDiagnosticsTest {
    assertTrue(rows.any{it.optString("capability")=="open_item"});assertEquals(out.optInt("events_seen")-6,out.optInt("events_dropped"))
   }
  }
+
+ @Test fun unrelatedFooterGrowthCannotEarnOrRetainTheDetailLesson() {
+  val folder = temporaryFolder.newFolder()
+  val scenario = Scenario(90600, host = "lesson-clinic.sim.invalid")
+  val now = SimulationTrainer.NOW
+  LearningDiagnosticClinic.visit("detail", scenario, FileBrainStorage(folder), now)
+  val visit = LearningDiagnosticClinic.visit("footer_growth", scenario, FileBrainStorage(folder), now + Curriculum.RETRY_MS + 1)
+  assertTrue("Must actually open the second detail", "open_item" in visit.task.successfulSkills)
+  assertTrue("Must exercise the measured control", "expand_description" in visit.task.attemptedSkills)
+  assertFalse(visit.descriptionExpanded)
+  assertFalse(visit.textExpansionVerified)
+  assertFalse("expand_description" in visit.task.successfulSkills)
+  assertEquals(0, visit.diagnostics.optInt("new_lessons"))
+  assertFalse(Memory(FileBrainStorage(folder)).site(scenario.host).curriculum.single { it.id == "expand_description" }.done)
+ }
 }

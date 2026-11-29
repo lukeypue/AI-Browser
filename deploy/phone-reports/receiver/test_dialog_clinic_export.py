@@ -79,3 +79,38 @@ class ResultsScrollCorpusMigrationTests(unittest.TestCase):
             for change in [lambda c:c['after'][4].update(verified=True),lambda c:c['after'][-1].update(actions=1),lambda c:c.update(behavior_passes=9)]:
                 changed=self.updated();change(changed)
                 with self.assertRaises(ValueError):sanitize(changed)
+
+class VisibleDescriptionCorpusTests(unittest.TestCase):
+    sanitizers = DialogClinicProvenanceMigrationTests.sanitizers
+
+    def current_capture(self):
+        from hashlib import sha256
+        from pathlib import Path
+        project = Path(__file__).resolve().parents[3] / 'ai-browser'
+        corpus = (project / 'brain-core/src/lab/fixtures/dialog-clinic.json').read_bytes()
+        extractor = (project / 'app/src/main/assets/sitebrain/content.js').read_bytes()
+        bundle = json.loads(corpus)
+        self.assertEqual(bundle['extractor_sha256'], sha256(extractor).hexdigest())
+        value = clinic()
+        value.update(manifest_sha256=bundle['manifest_sha256'],
+                     fixture_sha256=sha256(corpus).hexdigest(),
+                     extractor_sha256=bundle['extractor_sha256'])
+        return value
+
+    def test_current_capture_and_historical_capture_pass(self):
+        current = self.current_capture()
+        previous = ResultsScrollCorpusMigrationTests().updated()
+        self.assertNotEqual(current['fixture_sha256'], previous['fixture_sha256'])
+        for sanitize in self.sanitizers():
+            self.assertEqual(sanitize(copy.deepcopy(current)), current)
+            self.assertEqual(sanitize(copy.deepcopy(previous)), previous)
+
+    def test_mixed_capture_and_changed_manifest_fail(self):
+        current = self.current_capture()
+        previous = ResultsScrollCorpusMigrationTests().updated()
+        for sanitize in self.sanitizers():
+            for key in ('fixture_sha256', 'extractor_sha256', 'manifest_sha256'):
+                value = dict(current)
+                value[key] = previous[key] if key != 'manifest_sha256' else 'a' * 64
+                with self.assertRaises(ValueError):
+                    sanitize(value)

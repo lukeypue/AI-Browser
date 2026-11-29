@@ -750,34 +750,38 @@ class BrainEngine(
                 // detail. Observe the original click's postconditions before another
                 // action; a dialog alone never earns detail or learning credit.
                 val openingItem = action.kind == ActionKind.CLICK && action.target?.role == Role.RESULT_ITEM
-                fun itemDeadlineExpired(): Boolean {
-                    if (!openingItem || remainingWallMs() > 0L || result.status == VerifyStatus.HUMAN_NEEDED) return false
+                val expanding = action.kind == ActionKind.CLICK && action.target?.role == Role.EXPAND_TEXT &&
+                    Postcondition.TextExpanded in action.expect
+                val boundedOutcome = openingItem || expanding
+                fun outcomeDeadlineExpired(): Boolean {
+                    if (!boundedOutcome || remainingWallMs() > 0L || result.status == VerifyStatus.HUMAN_NEEDED) return false
                     ledger.status = TaskStatus.BUDGET_EXHAUSTED
-                    ledger.terminalReason = "task wall budget exhausted while observing item outcome"
+                    ledger.terminalReason = if (expanding) "task wall budget exhausted while observing text expansion"
+                        else "task wall budget exhausted while observing item outcome"
                     memory.saveLedger(ledger)
                     return true
                 }
-                if (itemDeadlineExpired()) return
+                if (outcomeDeadlineExpired()) return
                 var observationRechecks = 0
                 var observationReadFailed = false
                 var identityUnconfirmed = false
                 var unreadableRecheck = false
                 var deferredItem = false
-                val rechecks = if (openingItem) 2 else if (result.status == VerifyStatus.AMBIGUOUS) 1 else 0
+                val rechecks = if (openingItem) 2 else if (expanding || result.status == VerifyStatus.AMBIGUOUS) 1 else 0
                 for (attempt in 0 until rechecks) {
                     if (result.status in setOf(VerifyStatus.VERIFIED, VerifyStatus.HUMAN_NEEDED) ||
                         stopRequested.get() || ledger.blocked || ledger.done) break
-                    if (itemDeadlineExpired()) return
-                    val delay = if (openingItem) minOf(config.ambiguousRecheckMs.coerceIn(0L, 2_500L), remainingWallMs().coerceAtLeast(0L)) else config.ambiguousRecheckMs
+                    if (outcomeDeadlineExpired()) return
+                    val delay = if (boundedOutcome) minOf(config.ambiguousRecheckMs.coerceIn(0L, 2_500L), remainingWallMs().coerceAtLeast(0L)) else config.ambiguousRecheckMs
                     Thread.sleep(delay)
                     if (stopRequested.get()) break
-                    if (itemDeadlineExpired()) return
+                    if (outcomeDeadlineExpired()) return
                     observationRechecks++
-                    val again = try { executor.observe(clock(), if (openingItem) remainingWallMs().coerceAtLeast(1L) else Long.MAX_VALUE) }
+                    val again = try { executor.observe(clock(), if (boundedOutcome) remainingWallMs().coerceAtLeast(1L) else Long.MAX_VALUE) }
                     catch (interrupted: InterruptedException) { throw interrupted }
                     catch (_: Exception) {
                         observationReadFailed = true
-                        unreadableRecheck = openingItem
+                        unreadableRecheck = boundedOutcome
                         result = result.copy(status = VerifyStatus.AMBIGUOUS)
                         break
                     }
@@ -785,7 +789,7 @@ class BrainEngine(
                     after = again
                     deferredItem = openingItem
                     result = Verifier.verify(action, before, after, ledger.visited)
-                    if (itemDeadlineExpired()) return
+                    if (outcomeDeadlineExpired()) return
                     if (deferredItem && result.status == VerifyStatus.VERIFIED && !Verifier.deferredItemMatches(action, before, after)) {
                         identityUnconfirmed = true
                         unreadableRecheck = true
@@ -795,7 +799,7 @@ class BrainEngine(
                     }
                 }
                 if (stopRequested.get() && result.status != VerifyStatus.HUMAN_NEEDED) return
-                if (itemDeadlineExpired()) return
+                if (outcomeDeadlineExpired()) return
                 val unconfirmedText = result.status == VerifyStatus.AMBIGUOUS &&
                     result.unsatisfied.isNotEmpty() && result.unsatisfied.all { it == Postcondition.TextExpanded } &&
                     TextExpansion.growth(action, before, after) == null
@@ -828,7 +832,7 @@ class BrainEngine(
                     // or teach a negative binding/edge from this unknown outcome.
                     finishProgram(ledger, after, site, success = false, rememberFailure = false)
                     ledger.status = TaskStatus.PARTIAL
-                    ledger.terminalReason = if (unconfirmedText) "text expansion outcome unconfirmed; target measurement unavailable"
+                    ledger.terminalReason = if (expanding || unconfirmedText) "text expansion outcome unconfirmed; target measurement unavailable"
                         else "item outcome unconfirmed; waiting for a fresh opportunity"
                 } else if (verified) {
                     ledger.consecutiveFailures = 0

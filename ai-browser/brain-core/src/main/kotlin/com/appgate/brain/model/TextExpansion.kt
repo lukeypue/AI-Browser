@@ -44,16 +44,32 @@ data class TextExpansion(val document: String, val targets: List<TextTarget>, va
             return TextExpansion(document, targets, clicked)
         }
 
+        /** Only an unambiguous, measurable live opportunity can revisit an old description hold. */
+        fun hasMeasuredTarget(state: SemanticPageState): Boolean {
+            if (state.pageType != PageType.DETAIL || state.isHumanOnly || state.settle != Settle.IDLE) return false
+            val target = state.byRole(Role.EXPAND_TEXT).singleOrNull() ?: return false
+            if (!target.sameSite || target.isCommit) return false
+            return state.textExpansion?.targets?.any { it.control == target.id && it.reason == "MEASURED" } == true
+        }
+
         /** Null means unavailable or incomparable, never a global-text fallback. */
         fun growth(action: Action, before: SemanticPageState, after: SemanticPageState): Int? {
-            if (action.kind != ActionKind.CLICK || before.url != after.url || before.host != after.host) return null
+            val ref = action.target ?: return null
+            if (action.kind != ActionKind.CLICK || ref.role != Role.EXPAND_TEXT ||
+                before.pageType != PageType.DETAIL || after.pageType != PageType.DETAIL ||
+                before.isHumanOnly || after.isHumanOnly || before.settle != Settle.IDLE || after.settle != Settle.IDLE ||
+                before.url != after.url || before.host != after.host || before.dialogOpen != after.dialogOpen) return null
+            val id = ref.affordanceId ?: return null
+            val control = before.affordance(id) ?: return null
+            if (control.role != Role.EXPAND_TEXT || !control.enabled || !control.visible || !control.sameSite || control.isCommit) return null
             val a = before.textExpansion ?: return null
             val b = after.textExpansion ?: return null
             if (a.document != b.document) return null
-            val first = a.targets.singleOrNull { it.control == action.target?.affordanceId } ?: return null
+            val first = a.targets.singleOrNull { it.control == id } ?: return null
             val last = b.clicked ?: return null
             if (first.reason != "MEASURED" || last.reason != "MEASURED" ||
-                first.controlToken != last.controlToken || first.targetToken != last.targetToken) return null
+                first.control != last.control || first.controlToken != last.controlToken || first.targetToken != last.targetToken ||
+                a.clicked?.controlToken == first.controlToken) return null
             return last.visibleChars - first.visibleChars
         }
     }

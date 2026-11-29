@@ -51,7 +51,9 @@ object LearningDiagnosticClinic {
     }
 
     fun visit(kind: String, scenario: Scenario, storage: BrainStorage, now: Long): Visit {
-        val market = SimulationMarket(scenario, expandableListingKey = if (kind == "detail") "k2" else null)
+        val hasExpander = kind == "detail" || kind == "footer_growth"
+        val fixture = if (kind == "footer_growth") DescriptionFixture.FOOTER_ONLY else DescriptionFixture.CLIPPED
+        val market = SimulationMarket(scenario, expandableListingKey = if (hasExpander) "k2" else null, descriptionFixture = fixture)
         market.navigate("https://${scenario.host}/search?q=" + URLEncoder.encode(scenario.query, "UTF-8"), 1000)
         var opaque = false
         val renderer = object : Renderer by market {
