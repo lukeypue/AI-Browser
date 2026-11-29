@@ -24,11 +24,11 @@ if(cp) {
 const suffix=cp?' + pinned Kotlin verifier':'';
 async function observe(page){await page.evaluate(script);const settled=await page.evaluate(()=>window.__brainExecute({cmd:'settle',capMs:3000}));assert.equal(settled.state,'IDLE','real renderer must settle before curriculum selection');return page.evaluate(()=>window.__brainObserve());}
 async function execute(page,before,command){const result=await page.evaluate(({before,command})=>window.__brainExecute({...command,expectedDocumentId:before.documentId,expectedUrl:before.url}),{before,command});assert.equal(result.ok,true,JSON.stringify(result));}
-function proof(mode,before,after){
+function proof(mode,before,after,targetId){
  assert.ok(cp,'semantic proof requires explicit pinned core classpath');
  const result=spawnSync(process.env.JAVA_BIN||'/usr/lib/jvm/java-17-openjdk-amd64/bin/java',
  ['-Xmx128m','-cp',cp,fileURLToPath(new URL('./AndroidFixtureSemantics.java',import.meta.url))],
- {input:JSON.stringify({mode,before,after}),encoding:'utf8',timeout:20000,maxBuffer:1024*1024});
+ {input:JSON.stringify({mode,before,after,targetId}),encoding:'utf8',timeout:20000,maxBuffer:1024*1024});
  assert.equal(result.status,0,result.stderr||String(result.error));
  return JSON.parse(result.stdout);
 }
@@ -49,10 +49,20 @@ for(const style of ['classifieds','cars','marketplace','offerup']){
   const before=await observe(page);
   const button=page.getByRole('button',{name:/^(Read more|Show more)$/i});assert.equal(await button.count(),1,'recognized generic expand control');
   assert.equal(await button.getAttribute('aria-expanded'),'false');
-  await execute(page,before,{cmd:'click',id:before.elements.find(e=>e.name==='Read more').id});const after=await observe(page);
+  const clickedId=before.elements.find(e=>e.name==='Read more').id;
+  await execute(page,before,{cmd:'click',id:clickedId});const after=await observe(page);
   assert.equal(await button.getAttribute('aria-expanded'),'true');
   assert.ok(after.signals.textLength-before.signals.textLength>40,'real newly visible description exceeds strict verifier floor');
-  if(cp){const result=proof('expand',before,after);assert.equal(result.target_skill,'expand_description');assert.equal(result.expand_role,true);assert.equal(result.holds,true);assert.equal(proof('expand',before,before).holds,false,'unchanged text cannot pass');}
+  if(cp){
+   const result=proof('expand',before,after,clickedId);
+   assert.equal(result.target_skill,'expand_description');assert.equal(result.expand_role,true);
+   assert.equal(result.holds,true,'the grounded expansion must be verified');
+   assert.equal(proof('expand',before,before,clickedId).holds,false,'unchanged text cannot pass');
+   const other=before.elements.find(e=>e.id!==clickedId);
+   assert.ok(other,'independent wrong-target control required');
+   assert.equal(proof('expand',before,after,other.id).holds,false,'growth cannot credit a different control');
+   assert.equal(proof('expand',before,after).holds,false,'an ungrounded click cannot earn credit');
+  }
  }));
  test(style+' choice facet filters and persists across detail/back'+suffix,()=>fixture(style,async page=>{
   await openFilters(page);const before=await observe(page);

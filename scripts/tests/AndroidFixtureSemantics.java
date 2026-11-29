@@ -24,7 +24,15 @@ class AndroidFixtureSemantics {
    case "condition" -> new Postcondition.ConstraintApplied("condition","Good");
    default -> throw new IllegalArgumentException("unknown synthetic proof mode");
   };
-  Action action=new Action(ActionKind.CLICK,null,null,null,null,false,List.of(post),EffectClass.READ,null,"synthetic fixture proof");
+  // Use the id the browser actually clicked. Missing or unrelated controls cannot
+  // supply a before/after description proof.
+  AffordanceRef ref=null;
+  if (mode.equals("expand")) {
+   String id=input.optString("targetId","");
+   Affordance control=before.affordance(id);
+   if (control!=null) ref=new AffordanceRef(control.getRole(),null,null,null,id,null);
+  }
+  Action action=new Action(ActionKind.CLICK,ref,null,null,null,false,List.of(post),EffectClass.READ,null,"synthetic fixture proof");
   boolean holds=Verifier.INSTANCE.holds(post,action,before,after,Set.of(),new ArrayList<>());
   JsonObject output=new JsonObject();
   output.put("holds",holds);
