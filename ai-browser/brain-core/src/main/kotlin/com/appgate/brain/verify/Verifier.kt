@@ -7,6 +7,7 @@ import com.appgate.brain.model.Postcondition
 import com.appgate.brain.model.Role
 import com.appgate.brain.model.SemanticPageState
 import com.appgate.brain.model.ScrollContext
+import com.appgate.brain.model.TextExpansion
 import com.appgate.brain.model.Settle
 import com.appgate.brain.model.VerifierResult
 import com.appgate.brain.model.VerifyStatus
@@ -35,6 +36,10 @@ object Verifier {
             if (holds(p, action, before, after, visited, evidence)) satisfied += p else unsatisfied += p
         }
         if (unsatisfied.isEmpty()) return VerifierResult(VerifyStatus.VERIFIED, evidence, satisfied, unsatisfied)
+        if (unsatisfied.all { it == Postcondition.TextExpanded } && TextExpansion.growth(action, before, after) == null) {
+            evidence += "text target measurement unavailable or changed"
+            return VerifierResult(VerifyStatus.AMBIGUOUS, evidence, satisfied, unsatisfied)
+        }
         fun unconfirmed(p:Postcondition):Boolean=when(p) {
             Postcondition.ScrolledDown,Postcondition.EndOfResults->true
             Postcondition.NewResults,Postcondition.ResultsChanged->action.kind==ActionKind.SCROLL
@@ -92,8 +97,8 @@ object Verifier {
             ok
         }
         is Postcondition.TextExpanded -> {
-            val ok = after.textLength > before.textLength + 40 || after.detailText.length > before.detailText.length + 40
-            if (ok) evidence += "text expanded by ${after.textLength - before.textLength} chars"
+            val ok = TextExpansion.growth(action, before, after)?.let { it > 40 } == true
+            if (ok) evidence += "visible text expanded within the clicked target"
             ok
         }
         is Postcondition.DialogClosed -> {

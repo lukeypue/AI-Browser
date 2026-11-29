@@ -129,7 +129,8 @@ class VerifierTest {
         val close = Action(ActionKind.DISMISS, AffordanceRef(Role.CLOSE), expect = listOf(Postcondition.DialogClosed))
         assertEquals(VerifyStatus.VERIFIED, Verifier.verify(close, sps(dialog = true), sps(dialog = false)).status)
         val expand = Action(ActionKind.CLICK, AffordanceRef(Role.EXPAND_TEXT), expect = listOf(Postcondition.TextExpanded))
-        assertEquals(VerifyStatus.VERIFIED, Verifier.verify(expand, sps(page = PageType.DETAIL, textLength = 500), sps(page = PageType.DETAIL, textLength = 900)).status)
-        assertEquals(VerifyStatus.FAILED, Verifier.verify(expand, sps(page = PageType.DETAIL, textLength = 500), sps(page = PageType.DETAIL, textLength = 510)).status)
+        // Legacy page-global counters cannot establish the clicked text target.
+        assertEquals(VerifyStatus.AMBIGUOUS, Verifier.verify(expand, sps(page = PageType.DETAIL, textLength = 500), sps(page = PageType.DETAIL, textLength = 900)).status)
+        assertEquals(VerifyStatus.AMBIGUOUS, Verifier.verify(expand, sps(page = PageType.DETAIL, textLength = 500), sps(page = PageType.DETAIL, textLength = 510)).status)
     }
 }

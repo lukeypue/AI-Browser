@@ -201,7 +201,8 @@ data class SemanticPageState(
     val scrollY: Int = 0,
     val capturedAt: Long = 0L,
     val siteVersion: String = "",
-    val scrollContext: ScrollContext? = null
+    val scrollContext: ScrollContext? = null,
+    val textExpansion: TextExpansion? = null
 ) {
     val results: Collection? get() = collections.firstOrNull { it.role == "results" }
     val resultKeys: Set<String> get() = results?.itemKeys?.toSet() ?: emptySet()

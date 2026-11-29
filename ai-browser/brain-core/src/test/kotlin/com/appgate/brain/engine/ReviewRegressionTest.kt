@@ -96,6 +96,9 @@ class ReviewRegressionTest {
             override fun observe(timeoutMs: Long): String {
                 val raw = Json.parseObject(fake.observe(timeoutMs))
                 raw.optArray("elements")!!.add(JsonObject().put("id", "expand").put("tag", "button").put("name", "Show more").put("visible", true).put("enabled", true).put("region", "r2"))
+                val sample = Json.obj("control" to "expand", "controlToken" to "doc:control-1", "targetToken" to "doc:text-1",
+                    "visibleChars" to if (expanded) 800 else 80, "totalChars" to 800, "reason" to "MEASURED")
+                raw.put("documentId", "doc").put("textExpansion", Json.obj("document" to "doc", "targets" to JsonArray().add(sample), "clicked" to if (expanded) sample else null))
                 if (expanded) {
                     raw.put("detailText", raw.optString("detailText") + " Extra detailed information.".repeat(30))
                     raw.optObject("signals")!!.put("textLength", 3000)

@@ -17,6 +17,7 @@ import com.appgate.brain.model.PageType
 import com.appgate.brain.model.Postcondition
 import com.appgate.brain.model.Role
 import com.appgate.brain.model.ScrollContext
+import com.appgate.brain.model.TextExpansion
 import com.appgate.brain.model.SemanticPageState
 import com.appgate.brain.model.SiteModel
 import com.appgate.brain.model.Skill
@@ -93,6 +94,8 @@ class BrainEngine(
     private var lastPlannerCallAt = 0L
     private var latestPage: SemanticPageState? = null
     private var programBefore: SemanticPageState? = null
+    // Causal proof from this program only; never serialized with a resumed ledger.
+    private var programTextExpansion: Pair<Action, SemanticPageState>? = null
     // Atomic predicate satisfaction is separate from causal evidence for mastery.
     private val programSatisfiedSteps = mutableSetOf<Int>()
     private var lessonsBefore: Set<String> = emptySet()
@@ -294,6 +297,7 @@ class BrainEngine(
         ledger.diagnosticOutcomeReported=false
         latestPage = null
         programBefore = null
+        programTextExpansion = null
         // A partial program cannot carry verification credit across a process/task resume.
         ledger.programVerifiedSteps.clear()
         programSatisfiedSteps.clear()
@@ -540,6 +544,7 @@ class BrainEngine(
         }
         ledger.cursor = 0
         programBefore = latestPage
+        programTextExpansion = null
         ledger.programPage = latestPage?.pageType
         ledger.programVerifiedSteps.clear()
         programSatisfiedSteps.clear()
@@ -791,6 +796,10 @@ class BrainEngine(
                 }
                 if (stopRequested.get() && result.status != VerifyStatus.HUMAN_NEEDED) return
                 if (itemDeadlineExpired()) return
+                val unconfirmedText = result.status == VerifyStatus.AMBIGUOUS &&
+                    result.unsatisfied.isNotEmpty() && result.unsatisfied.all { it == Postcondition.TextExpanded } &&
+                    TextExpansion.growth(action, before, after) == null
+                if (unconfirmedText) unreadableRecheck = true
                 if (!acceptPage(ledger, after, profile)) return
                 latestPage = after
                 diagnostic(ledger, before, after, grounded.step, result.status, when (result.status) {
@@ -819,9 +828,12 @@ class BrainEngine(
                     // or teach a negative binding/edge from this unknown outcome.
                     finishProgram(ledger, after, site, success = false, rememberFailure = false)
                     ledger.status = TaskStatus.PARTIAL
-                    ledger.terminalReason = "item outcome unconfirmed; waiting for a fresh opportunity"
+                    ledger.terminalReason = if (unconfirmedText) "text expansion outcome unconfirmed; target measurement unavailable"
+                        else "item outcome unconfirmed; waiting for a fresh opportunity"
                 } else if (verified) {
                     ledger.consecutiveFailures = 0
+                    if (Verifier.holds(Postcondition.TextExpanded, action, before, after, emptySet(), mutableListOf()))
+                        programTextExpansion = action to before
                     programSatisfiedSteps += ledger.cursor
                     if (grounded.action.kind != ActionKind.WAIT && verifiedChange(grounded.action, before, after))
                         ledger.programVerifiedSteps += ledger.cursor
@@ -938,10 +950,16 @@ class BrainEngine(
                 step.role == Role.SEARCH_BOX && !step.submit && step.arg == ledger.goal.query &&
                 step.expect == listOf(Postcondition.ValueIs("query", ledger.goal.query))
         }
+        fun postHolds(post: Postcondition): Boolean = when (post) {
+            Postcondition.TextExpanded -> programTextExpansion?.let { (action, start) ->
+                Verifier.holds(post, action, start, sps, emptySet(), mutableListOf())
+            } == true
+            is Postcondition.AnyOf -> post.alternatives.any(::postHolds)
+            else -> before != null && Verifier.holds(post, Action(ActionKind.WAIT), before, sps, emptySet(), mutableListOf())
+        }
+        val unmetProgramPost = ledger.programPost.filterNot(::postHolds)
         val programEvidence = success && before != null && required.isNotEmpty() && required.all(::hasStepEvidence) &&
-            ledger.programPost.isNotEmpty() && ledger.programPost.all {
-                Verifier.holds(it, Action(ActionKind.WAIT), before, sps, emptySet(), mutableListOf())
-            }
+            ledger.programPost.isNotEmpty() && unmetProgramPost.isEmpty()
         val verified = programEvidence && capabilityHolds
         val paginationScroll=ledger.programCapability in setOf("load_more","scroll_results","next_page") &&
             ledger.currentProgram.any{it.kind==StepKind.SCROLL} && ledger.programPost.isNotEmpty() &&
@@ -949,7 +967,13 @@ class BrainEngine(
         val scrollDelta=before?.let{ScrollContext.delta(it,sps)}
         // A failed unrelated action still records its failure; only a successful
         // scroll procedure with an unconfirmed pagination outcome is deferred.
-        val canRememberFailure=rememberFailure && !(success && !verified && before!=null && paginationScroll && scrollDelta==null)
+        fun unconfirmedText(post: Postcondition): Boolean = when (post) {
+            Postcondition.TextExpanded -> programTextExpansion?.let { (action, start) -> TextExpansion.growth(action,start,sps)==null } == true
+            is Postcondition.AnyOf -> post.alternatives.any(::unconfirmedText)
+            else -> false
+        }
+        val uncertainExpansion = success && unmetProgramPost.isNotEmpty() && unmetProgramPost.all(::unconfirmedText)
+        val canRememberFailure=rememberFailure && !uncertainExpansion && !(success && !verified && before!=null && paginationScroll && scrollDelta==null)
         // A verified end-of-list is useful navigation, but no evidence that this
         // program loaded new listings. Neither award mastery nor punish a valid
         // learned procedure for reaching the ordinary end of a collection.
@@ -1023,6 +1047,7 @@ class BrainEngine(
             ledger.constraintAttempts.remove(discoveryKey)
         }
         programBefore = null
+        programTextExpansion = null
         memory.saveLedger(ledger)
         memory.saveSite(site)
         memoryCheckpoint(ledger, memoryCode, savedCapability, before, strategyComparison(ledger,savedCapability,strategyKey)

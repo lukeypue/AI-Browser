@@ -111,6 +111,123 @@
     return clean(parts.join(" ")).slice(0, max);
   }
 
+  // Expansion evidence stays attached to the observed control and its original prose
+  // node, even if clicking removes the control. No page text or DOM identifier is
+  // added to this protocol; opaque identities are process-local only.
+  const textIdentities = new WeakMap();
+  let nextTextIdentity = 1, lastTextTargets = new Map(), clickedTextTarget = null;
+  function textIdentity(node, kind) {
+    if (!textIdentities.has(node)) textIdentities.set(node, nextTextIdentity++);
+    return documentId + ':' + kind + '-' + textIdentities.get(node);
+  }
+  const textExcluded = 'button, a, input, select, textarea, summary, [role=button], [role=link], nav, header, footer, form, script, style, noscript, template';
+  function proseTarget(control) {
+    const excluded = /^(BODY|HTML|MAIN|NAV|HEADER|FOOTER|FORM)$/;
+    const usable = node => node && !excluded.test(node.tagName) && !node.matches(textExcluded) &&
+      !node.querySelector('nav,header,footer,form,input,select,textarea') && clean(node.textContent).length >= 40;
+    const refs = clean(control.getAttribute('aria-controls')).split(/\s+/).filter(Boolean);
+    if (refs.length) return refs.length === 1 && usable(document.getElementById(refs[0])) ? document.getElementById(refs[0]) : null;
+    if (control.tagName === 'SUMMARY' && control.parentElement?.tagName === 'DETAILS') return control.parentElement;
+    // Local adjacency only. Never guess the main/article/body as a description.
+    let branch = control;
+    for (let depth = 0; branch && depth < 3; depth++, branch = branch.parentElement) {
+      if (usable(branch.previousElementSibling) && !branch.previousElementSibling.querySelector('button,a,[role=button],[role=link]'))
+        return branch.previousElementSibling;
+      const parent = branch.parentElement;
+      if (!parent || excluded.test(parent.tagName)) break;
+      const ownText = Array.from(parent.childNodes).filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.nodeValue).join(' ');
+      if (clean(ownText).length >= 40 && usable(parent)) return parent;
+    }
+    return null;
+  }
+  function localScrollPositions(target) {
+    const positions = [];
+    const descendants = document.createTreeWalker(target, NodeFilter.SHOW_ELEMENT);
+    let child = target;
+    do {
+      if (positions.length >= 256) return null;
+      positions.push([child, child.scrollLeft, child.scrollTop]);
+    } while ((child = descendants.nextNode()));
+    let depth = 0;
+    for (let el = target.parentElement; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+      if (++depth > 32) return null;
+      positions.push([el, el.scrollLeft, el.scrollTop]);
+    }
+    return positions;
+  }
+  function measureTextTarget(binding, budget) {
+    const row = {control:binding.control, controlToken:binding.controlToken, targetToken:binding.targetToken,
+      visibleChars:0, totalChars:0, reason:'UNBOUND'};
+    const target = binding.target;
+    if (!target) return row;
+    if (!target.isConnected) return {...row, reason:'TARGET_GONE'};
+    if (!binding.scrolls || binding.scrolls.some(([el,x,y]) => !el.isConnected || el.scrollLeft !== x || el.scrollTop !== y))
+      return {...row, reason:'UNSUPPORTED'};
+    if (budget.cache.has(target)) return {...row, ...budget.cache.get(target)};
+    const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+    let visited = 0, measured = 0;
+    while (walker.nextNode()) {
+      if (++visited > 256) return {...row, visibleChars:0, totalChars:0, reason:'LIMIT'};
+      const node = walker.currentNode, parent = node.parentElement;
+      if (!parent || parent.closest(textExcluded)) continue;
+      const text = node.nodeValue || '';
+      if (row.totalChars + text.length > 8192 || text.length > budget.remaining) return {...row, visibleChars:0, totalChars:0, reason:'LIMIT'};
+      budget.remaining -= text.length;
+      row.totalChars += text.length;
+      let left = -Infinity, right = Infinity, top = -Infinity, bottom = Infinity, hidden = false, depth = 0;
+      for (let el = parent; el; el = el.parentElement) {
+        if (++depth > 32) return {...row, visibleChars:0, totalChars:0, reason:'LIMIT'};
+        const style = getComputedStyle(el);
+        if (style.transform !== 'none' || (style.clipPath && style.clipPath !== 'none') || (style.clip && style.clip !== 'auto'))
+          return {...row, visibleChars:0, totalChars:0, reason:'UNSUPPORTED'};
+        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' ||
+            el.getAttribute('aria-hidden') === 'true' || parseFloat(style.opacity || '1') < 0.05) hidden = true;
+        if (style.display === 'contents' || el === document.body || el === document.documentElement) continue;
+        const rect = el.getBoundingClientRect();
+        // The viewport is deliberately excluded: scrolling a page is not expansion.
+        // Local clipping and line clamps determine accessible description text.
+        if (/(hidden|clip|auto|scroll)/.test(style.overflowX)) {left = Math.max(left, rect.left + el.clientLeft); right = Math.min(right, rect.left + el.clientLeft + el.clientWidth);}
+        if (/(hidden|clip|auto|scroll)/.test(style.overflowY) || Number(style.webkitLineClamp) > 0) {top = Math.max(top, rect.top + el.clientTop); bottom = Math.min(bottom, rect.top + el.clientTop + el.clientHeight);}
+      }
+      if (hidden) continue;
+      const range = document.createRange();
+      for (let index = 0; index < text.length; index++) {
+        if (/\s/.test(text[index])) continue;
+        if (++measured > 8192) return {...row, visibleChars:0, totalChars:0, reason:'LIMIT'};
+        range.setStart(node, index); range.setEnd(node, index + 1);
+        const r = range.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && Math.min(r.right,right)-Math.max(r.left,left) >= r.width * 0.9 &&
+            Math.min(r.bottom,bottom)-Math.max(r.top,top) >= r.height * 0.9) row.visibleChars++;
+      }
+    }
+    const metrics = {visibleChars:row.visibleChars, totalChars:row.totalChars, reason:'MEASURED'};
+    budget.cache.set(target,metrics);
+    return {...row, ...metrics};
+  }
+  function textExpansionObservation(authOrChallenge) {
+    if (authOrChallenge) {lastTextTargets = new Map(); clickedTextTarget = null; return null;}
+    const targets = [], bindings = new Map(), budget = {remaining:8192, cache:new WeakMap()};
+    // Reserve the observation budget for the action being verified before scanning
+    // any newly appeared controls. Unrelated disclosures cannot starve it.
+    const clicked = clickedTextTarget ? measureTextTarget(clickedTextTarget,budget) : null;
+    const candidates = [];
+    for (const [control, el] of lastElements) {
+      const namedExpander = /\b(read more|show more|see more|view more|more details|view details|see full|show full|expand|full description|more)\b/i.test(accessibleName(el));
+      if (!el.matches('summary,[aria-expanded]') && !namedExpander) continue;
+      const target = proseTarget(el);
+      if (!target && !namedExpander) continue;
+      candidates.push({control,el,target});
+    }
+    candidates.sort((a,b) => Number(!!b.target)-Number(!!a.target));
+    for (const {control,el,target} of candidates.slice(0,16)) {
+      const binding = {control, controlToken:textIdentity(el,'control'), targetToken:target ? textIdentity(target,'text') : '', target,
+        scrolls:target ? localScrollPositions(target) : []};
+      bindings.set(control,binding); targets.push(measureTextTarget(binding,budget));
+    }
+    lastTextTargets = bindings;
+    return {document:documentId, targets, clicked};
+  }
+
   // Label text without the text of the control it wraps (a <label> around a <select> would
   // otherwise include every option).
   function labelText(label, control, max) {
@@ -633,6 +750,7 @@
       v: 3,
       documentId,
       scrollContext,
+      textExpansion: textExpansionObservation(authOrChallenge),
       url: location.href,
       host: location.host.toLowerCase(),
       title: authOrChallenge ? "" : redact(document.title || "", 120),
@@ -912,6 +1030,7 @@
         const el = elementFor(cmd.id);
         if (!el) return { ok: false, detail: "TARGET_MISSING" };
         if (guard.blocks(el)) return { ok: false, detail: "GUARD_BLOCKED" };
+        clickedTextTarget = lastTextTargets.get(cmd.id) || null;
         const listingHref = lastListingLinks.get(cmd.id);
         if (guard.mode === "TRAIN" && listingHref && el.tagName === "A") {
           if (el.href !== listingHref) return { ok: false, detail: "STALE_TARGET" };

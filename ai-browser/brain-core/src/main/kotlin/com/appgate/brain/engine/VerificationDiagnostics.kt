@@ -15,6 +15,8 @@ object VerificationDiagnostics {
    readFailed->"RECHECK_UNREADABLE"
    identityUnconfirmed->"ITEM_IDENTITY_UNCONFIRMED"
    result.status==VerifyStatus.VERIFIED->"VERIFIED"
+   action.expect==listOf(Postcondition.TextExpanded) && TextExpansion.growth(action,before,after)==null->"TEXT_TARGET_UNAVAILABLE"
+   action.expect==listOf(Postcondition.TextExpanded)->"TEXT_TARGET_NO_GROWTH"
    action.expect.isEmpty()->"NO_EXPECTATIONS"
    after.settle!=Settle.IDLE->"PAGE_UNSETTLED"
    before.hash==after.hash->"NO_SEMANTIC_CHANGE"
